@@ -121,7 +121,9 @@ class FramesExtractor:
         video_path: Optional[str] = None,
         frames: int = 3,
         ffmpeg_path: Optional[str] = None,
-        threads_arg: Optional[list[str]] = []
+        threads_arg: Optional[list[str]] = [],
+        prefilter: Optional[str] = None,
+        sizes: Optional[set] = None
     ) -> str:
         """
         Detects the amount of cropping to remove black bars.
@@ -168,7 +170,7 @@ class FramesExtractor:
                 '-ss', str(start_time),
                 '-i', str(video_path),
                 '-vframes', str(frames),
-                '-vf', 'cropdetect',
+                '-vf', f'{prefilter},cropdetect' if prefilter else 'cropdetect',
                 '-f', 'null', '-'
             ]
 
@@ -188,11 +190,42 @@ class FramesExtractor:
             for match in matches:
                 crop_list.append(match)
 
+            # the frame size at this point of the file, as ffmpeg states it
+            # for the stream it writes; a caller passes `sizes` to learn
+            # whether the picture changes size along the way
+            if sizes is not None:
+                written = re.search(
+                    r"Output #0.*?Video:.*?, (\d{2,5}x\d{2,5})[ ,\[]",
+                    crop_output, re.S
+                )
+                if written:
+                    sizes.add(written.group(1))
+
         crop = []
         if crop_list:
             crop = ['-vf', str(Counter(crop_list).most_common()[0][0])]
 
         return crop
+
+    def fit_to_declared_size(self) -> Optional[str]:
+        """
+        The filter that fits every frame to the size the video stream
+        declares: scaled down to fit, centred, padded. It is the filter a
+        normalizing conversion applies, so that a file and its normalized
+        conversion give the same frames.
+
+        :return: the filter, or None when the size cannot be read.
+        """
+        output = run([self.ffmpeg_path, '-i', self.video_path], capture_output=True)
+        text = output.stdout.decode(errors='ignore') + output.stderr.decode(errors='ignore')
+        match = re.search(r"Stream #.*Video:.*?, (\d{2,5})x(\d{2,5})[ ,\[]", text)
+        if not match:
+            return None
+        width, height = match.group(1), match.group(2)
+        return (
+            f'scale={width}:{height}:force_original_aspect_ratio=decrease,'
+            f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1'
+        )
 
     def extract(self) -> None:
         """
@@ -208,28 +241,55 @@ class FramesExtractor:
         video_path = self.video_path
         output_dir = self.output_dir
 
+        sizes = set()
         crop = FramesExtractor.detect_crop(
-            video_path=video_path, frames=3, ffmpeg_path=ffmpeg_path, threads_arg=self.threads_arg
+            video_path=video_path, frames=3, ffmpeg_path=ffmpeg_path, threads_arg=self.threads_arg,
+            sizes=sizes
         )
 
-        # The command every hash so far was made with comes first, and its
-        # frames are taken whenever it yields any. Two kinds of file yield
-        # none, and get further attempts in this order:
-        #  - the colour tags are "reserved" (seen on AV1) and the scaler
-        #    refuses them ("Unsupported input ... prim:reserved"): restated,
-        #    with the crop kept so the hash still matches a copy of the same
-        #    video with usable tags
-        #  - the picture changes size mid-stream and the crop, detected on the
-        #    larger part, does not fit the smaller frames the file opens with
-        #    ("Invalid too big or non positive size"): no crop
+        # A file whose picture keeps one size gets the command every hash so
+        # far was made with, and its frames are taken whenever it yields any.
+        #
+        # A picture that changes size mid-stream is first fitted, frame by
+        # frame, to the size the stream declares, the way a conversion that
+        # normalizes the file does, and the crop is detected on those frames.
+        # The file then hashes like its normalized conversion. Without this
+        # each size was squeezed to the square on its own, and a crop detected
+        # on the larger part did not fit the smaller frames the file opens
+        # with ("Invalid too big or non positive size": no frames at all).
+        #
+        # Colour tags of "reserved" (seen on AV1) are refused by the scaler
+        # ("Unsupported input ... prim:reserved"): when the first command
+        # yields nothing they are restated, with the crop kept so the hash
+        # still matches a copy of the same video with usable tags.
         retag = 'setparams=color_primaries=bt709:color_trc=bt709'
-        attempts = [crop]
-        if crop:
-            attempts.append(['-vf', f'{retag},{crop[1]}'])
-            attempts.append([])
-        attempts.append(['-vf', retag])
 
-        for filters in attempts:
+        def normalized():
+            fit = self.fit_to_declared_size()
+            if not fit:
+                return None
+            fitted_crop = FramesExtractor.detect_crop(
+                video_path=video_path, frames=3, ffmpeg_path=ffmpeg_path,
+                threads_arg=self.threads_arg, prefilter=fit
+            )
+            return ['-vf', ','.join([fit] + fitted_crop[1:])]
+
+        attempts = []
+        if len(sizes) > 1:
+            attempts.append(normalized)
+        attempts.append(lambda: crop)
+        if crop:
+            attempts.append(lambda: ['-vf', f'{retag},{crop[1]}'])
+        if len(sizes) <= 1:
+            attempts.append(normalized)
+        if crop:
+            attempts.append(lambda: [])
+        attempts.append(lambda: ['-vf', retag])
+
+        for attempt in attempts:
+            filters = attempt()
+            if filters is None:
+                continue
             command = [
                 ffmpeg_path,
                 *self.threads_arg,
