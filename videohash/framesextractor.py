@@ -212,17 +212,37 @@ class FramesExtractor:
             video_path=video_path, frames=3, ffmpeg_path=ffmpeg_path, threads_arg=self.threads_arg
         )
 
-        command = [
-            ffmpeg_path,
-            *self.threads_arg,
-            '-i', video_path,
-            *crop,
-            '-s', '144x144',
-            *self.duration_arg,
-            '-r', str(self.interval),
-            f'{output_dir}video_frame_%07d.jpeg'
-        ]
-        output = run(command, capture_output=True)
+        # The command every hash so far was made with comes first, and its
+        # frames are taken whenever it yields any. Two kinds of file yield
+        # none, and get further attempts in this order:
+        #  - the colour tags are "reserved" (seen on AV1) and the scaler
+        #    refuses them ("Unsupported input ... prim:reserved"): restated,
+        #    with the crop kept so the hash still matches a copy of the same
+        #    video with usable tags
+        #  - the picture changes size mid-stream and the crop, detected on the
+        #    larger part, does not fit the smaller frames the file opens with
+        #    ("Invalid too big or non positive size"): no crop
+        retag = 'setparams=color_primaries=bt709:color_trc=bt709'
+        attempts = [crop]
+        if crop:
+            attempts.append(['-vf', f'{retag},{crop[1]}'])
+            attempts.append([])
+        attempts.append(['-vf', retag])
+
+        for filters in attempts:
+            command = [
+                ffmpeg_path,
+                *self.threads_arg,
+                '-i', video_path,
+                *filters,
+                '-s', '144x144',
+                *self.duration_arg,
+                '-r', str(self.interval),
+                f'{output_dir}video_frame_%07d.jpeg'
+            ]
+            output = run(command, capture_output=True)
+            if len(os.listdir(self.output_dir)) > 0:
+                break
 
         if len(os.listdir(self.output_dir)) == 0:
             raise FFmpegFailedToExtractFrames(
